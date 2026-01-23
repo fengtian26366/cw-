@@ -10,7 +10,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, ContextTyp
 BOT_TOKEN = "8526105349:AAECZ57A2_Lps2J99qPyZE1FhmWy_TGl4pw"
 
 # 允许操作机器人的人（Telegram 数字ID）
-ADMIN_IDS = {8007220803,5627412170,6682993271}  # 你可以加多个：{8007220803, 7736035882}
+ADMIN_IDS = {8007220803,5627412170,6682993271,1868773653}  # 你可以加多个：{8007220803, 7736035882}
 # =================================================
 
 # ===== 路径：永远以脚本所在目录为准 =====
@@ -349,3 +349,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
