@@ -3,38 +3,32 @@ import os
 import re
 import sys
 from datetime import datetime
+
+import psycopg2
+from psycopg2.extras import Json
+
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
-# ===================== 你要填 =====================
-BOT_TOKEN = "8526105349:AAECZ57A2_Lps2J99qPyZE1FhmWy_TGl4pw"
-
+# ===================== 你要填（只填管理员ID，不填token） =====================
 # 允许操作机器人的人（Telegram 数字ID）
-ADMIN_IDS = {8007220803,5627412170,6682993271,1868773653}  # 你可以加多个：{8007220803, 7736035882}
-# =================================================
+ADMIN_IDS = {8007220803, 5627412170, 6682993271, 1868773653, 7732943107}
+# ===========================================================================
 
-# ===== 路径：永远以脚本所在目录为准 =====
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-ALLOWLIST_FILE = os.path.join(BASE_DIR, "allowlist.txt")
-STATE_FILE     = os.path.join(BASE_DIR, "bot_state.json")
-SEEN_FILE      = os.path.join(BASE_DIR, "bot_seen.json")
-LOG_FILE       = os.path.join(BASE_DIR, "bot.log")
+# 从环境变量读取（Railway Variables）
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+DB_URL = os.getenv("DATABASE_URL", "")
 
-# ===== 地址识别：允许后面跟字符，后面会统一截断成标准长度 =====
-TRC20_RE = re.compile(r"T[1-9A-HJ-NP-Za-km-z]{33,120}")
-EVM_RE   = re.compile(r"0x[a-fA-F0-9]{40}")
+# ===== 地址识别 =====
+# TRC20(TRON) Base58：严格 34 位（T + 33）。不要 lower()！
+TRC20_RE = re.compile(r"\bT[1-9A-HJ-NP-Za-km-z]{33}\b")
+# EVM：0x + 40 hex
+EVM_RE = re.compile(r"\b0x[a-fA-F0-9]{40}\b")
 
-def log(msg: str):
-    line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
-    print(line)
-    try:
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except:
-        pass
 
 def now_str():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
 
 def normalize_text(s: str) -> str:
     if not s:
@@ -44,69 +38,20 @@ def normalize_text(s: str) -> str:
     s = s.replace("\u3000", " ")
     return s
 
-def normalize_addr(a: str) -> str:
-    if not a:
-        return ""
-    a = normalize_text(a)
-    return a.strip().lower()
 
 def canon_addr(a: str) -> str:
     """
-    统一成标准地址，解决“加白不生效”
-    - TRC20：34位（T + 33）
-    - EVM：42位（0x + 40）
+    统一地址格式：
+    - EVM：统一小写
+    - TRC20：保留大小写（Base58 大小写有意义）
     """
-    a = normalize_addr(a)
-    if a.startswith("t") and len(a) >= 34:
-        return a[:34]
-    if a.startswith("0x") and len(a) >= 42:
-        return a[:42]
+    a = normalize_text(a).strip()
+    if a.startswith(("0x", "0X")) and len(a) >= 42:
+        return a[:42].lower()
+    if a.startswith(("T", "t")) and len(a) >= 34:
+        return a[:34]  # 不 lower
     return a
 
-def load_json(path, default):
-    if not os.path.exists(path):
-        return default
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception as e:
-        log(f"load_json failed: {path} err={e}")
-        return default
-
-def save_json(path, data):
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        log(f"save_json failed: {path} err={e}")
-
-# allowlist 自动热加载（文件一保存就生效）
-_allowlist_cache = set()
-_allowlist_mtime = None
-
-def load_allowlist():
-    s = set()
-    if not os.path.exists(ALLOWLIST_FILE):
-        return s
-    with open(ALLOWLIST_FILE, "r", encoding="utf-8") as f:
-        for line in f:
-            x = canon_addr(line)
-            if x and not x.startswith("#"):
-                s.add(x)
-    return s
-
-def get_allowlist():
-    global _allowlist_cache, _allowlist_mtime
-    if not os.path.exists(ALLOWLIST_FILE):
-        _allowlist_cache = set()
-        _allowlist_mtime = None
-        return _allowlist_cache
-    mtime = os.path.getmtime(ALLOWLIST_FILE)
-    if _allowlist_mtime != mtime:
-        _allowlist_cache = load_allowlist()
-        _allowlist_mtime = mtime
-        log(f"ALLOWLIST auto-reloaded count={len(_allowlist_cache)} path={ALLOWLIST_FILE}")
-    return _allowlist_cache
 
 def extract_addresses(text: str):
     text = normalize_text(text)
@@ -119,67 +64,183 @@ def extract_addresses(text: str):
         found.add(canon_addr(m))
     return list(found)
 
-# ------------------ 权限 ------------------
 
+# ------------------ 权限 ------------------
 def is_admin(update: Update) -> bool:
     u = update.effective_user
     return bool(u and u.id in ADMIN_IDS)
 
+
 async def deny(update: Update):
-    await update.message.reply_text("❌ 你没有权限操作此机器人")
+    msg = update.effective_message
+    if msg:
+        await msg.reply_text("❌ 你没有权限操作此机器人")
 
-# ------------------ 状态 ------------------
 
-# state:
-# {
-#   "alert_chat_id": -100xxx,
-#   "bound_chat_ids": [-100a, -100b],
-#   "alert_every_time": true/false,   # true=每次都报；false=去重
-#   "dedupe_scope": "per_group"/"global"
-# }
-state = load_json(STATE_FILE, {
+# ------------------ 数据库 ------------------
+DEFAULT_STATE = {
     "alert_chat_id": None,
     "bound_chat_ids": [],
-    "alert_every_time": True,
-    "dedupe_scope": "per_group",
-})
+    "alert_every_time": True,   # True=每次都报；False=去重
+    "dedupe_scope": "per_group" # per_group / global
+}
 
-seen = load_json(SEEN_FILE, {})  # global:{addr:true}  per_group:{chatid:{addr:true}}
+
+def db_conn():
+    if not DB_URL:
+        raise RuntimeError("缺少 DATABASE_URL（Railway Variables 里设置）")
+    return psycopg2.connect(DB_URL)
+
+
+def init_db():
+    """
+    启动自动建表 + 初始化 state（你不需要手动进数据库敲SQL）
+    """
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            # KV 表：存 state 等配置
+            cur.execute("""
+            create table if not exists bot_kv (
+              k text primary key,
+              v jsonb not null,
+              updated_at timestamptz not null default now()
+            );
+            """)
+            # allowlist 表：白名单
+            cur.execute("""
+            create table if not exists allowlist (
+              addr text primary key,
+              added_by bigint,
+              added_at timestamptz default now()
+            );
+            """)
+            # seen 表：去重记录
+            cur.execute("""
+            create table if not exists seen_addr (
+              scope text not null,          -- 'global' 或 'chat:<id>'
+              addr  text not null,
+              first_seen_at timestamptz default now(),
+              primary key (scope, addr)
+            );
+            """)
+
+            # 初始化 state
+            cur.execute("select v from bot_kv where k='state'")
+            row = cur.fetchone()
+            if not row:
+                cur.execute("insert into bot_kv(k, v) values('state', %s)", (Json(DEFAULT_STATE),))
+
+
+def db_get_state():
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("select v from bot_kv where k='state'")
+            row = cur.fetchone()
+            return row[0] if row else DEFAULT_STATE.copy()
+
+
+def db_save_state(state_obj):
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "insert into bot_kv(k, v) values('state', %s) "
+                "on conflict (k) do update set v=excluded.v, updated_at=now()",
+                (Json(state_obj),)
+            )
+
+
+def db_get_allowlist():
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("select addr from allowlist")
+            return set(r[0] for r in cur.fetchall())
+
+
+def db_allow_add(addr: str, uid: int):
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "insert into allowlist(addr, added_by) values(%s,%s) on conflict do nothing",
+                (addr, uid)
+            )
+
+
+def db_allow_del(addr: str):
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("delete from allowlist where addr=%s", (addr,))
+
+
+def db_seen_check(scope: str, addr: str) -> bool:
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("select 1 from seen_addr where scope=%s and addr=%s", (scope, addr))
+            return cur.fetchone() is not None
+
+
+def db_seen_mark(scope: str, addr: str):
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "insert into seen_addr(scope, addr) values(%s,%s) on conflict do nothing",
+                (scope, addr)
+            )
+
+
+def db_seen_reset(scope: str | None = None):
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            if scope:
+                cur.execute("delete from seen_addr where scope=%s", (scope,))
+            else:
+                cur.execute("delete from seen_addr")
+
+
+# ------------------ 运行态 state（从DB加载） ------------------
+state = {}
+
 
 def persist():
-    save_json(STATE_FILE, state)
-    save_json(SEEN_FILE, seen)
+    db_save_state(state)
+
 
 def is_bound(chat_id: int) -> bool:
     return chat_id in set(state.get("bound_chat_ids", []))
 
-def seen_check(chat_id: int, addr: str) -> bool:
+
+def allowlist_cached():
+    # 这里简单每次读DB，量不大够用；后续可加缓存
+    return db_get_allowlist()
+
+
+def seen_scope(chat_id: int) -> str:
+    scope = state.get("dedupe_scope", "per_group")
+    if scope == "global":
+        return "global"
+    return f"chat:{chat_id}"
+
+
+def should_skip_by_seen(chat_id: int, addr: str) -> bool:
     if state.get("alert_every_time", True):
         return False
-    scope = state.get("dedupe_scope", "per_group")
-    if scope == "global":
-        return bool(seen.get(addr))
-    return bool(seen.get(str(chat_id), {}).get(addr))
+    scope = seen_scope(chat_id)
+    return db_seen_check(scope, addr)
 
-def seen_mark(chat_id: int, addr: str):
-    scope = state.get("dedupe_scope", "per_group")
-    if scope == "global":
-        seen[addr] = True
-        return
-    key = str(chat_id)
-    if key not in seen:
-        seen[key] = {}
-    seen[key][addr] = True
 
-# ------------------ 命令（加前缀避免冲突）------------------
+def mark_seen(chat_id: int, addr: str):
+    scope = seen_scope(chat_id)
+    db_seen_mark(scope, addr)
 
+
+# ------------------ 命令（都加 w_ 前缀）------------------
 async def cmd_w_setalert(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return await deny(update)
     chat = update.effective_chat
     state["alert_chat_id"] = chat.id
     persist()
-    await update.message.reply_text(f"✅ 已设置本群为报警群\nID: {chat.id}")
+    await update.effective_message.reply_text(f"✅ 已设置本群为报警群\nID: {chat.id}")
+
 
 async def cmd_w_bind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
@@ -188,7 +249,8 @@ async def cmd_w_bind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat.id not in state["bound_chat_ids"]:
         state["bound_chat_ids"].append(chat.id)
         persist()
-    await update.message.reply_text(f"✅ 本群已绑定监控\nID: {chat.id}")
+    await update.effective_message.reply_text(f"✅ 本群已绑定监控\nID: {chat.id}")
+
 
 async def cmd_w_unbind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
@@ -197,32 +259,32 @@ async def cmd_w_unbind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if chat.id in state["bound_chat_ids"]:
         state["bound_chat_ids"].remove(chat.id)
         persist()
-        await update.message.reply_text("✅ 已解绑，本群不再监控")
+        await update.effective_message.reply_text("✅ 已解绑，本群不再监控")
     else:
-        await update.message.reply_text("ℹ️ 本群未绑定")
+        await update.effective_message.reply_text("ℹ️ 本群未绑定")
+
 
 async def cmd_w_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return await deny(update)
-    allowlist = get_allowlist()
+    al = allowlist_cached()
     msg = (
         "📌 状态\n"
-        f"- BASE_DIR: {BASE_DIR}\n"
-        f"- allowlist路径: {ALLOWLIST_FILE}\n"
-        f"- allowlist存在: {os.path.exists(ALLOWLIST_FILE)}\n"
-        f"- allowlist数量: {len(allowlist)}\n"
+        f"- Python: {sys.version.split()[0]}\n"
         f"- 报警群ID: {state.get('alert_chat_id')}\n"
         f"- 监控群数量: {len(state.get('bound_chat_ids', []))}\n"
         f"- 每次都报警: {state.get('alert_every_time')}\n"
         f"- 去重范围: {state.get('dedupe_scope')}\n"
+        f"- 白名单数量: {len(al)}\n"
     )
-    await update.message.reply_text(msg)
+    await update.effective_message.reply_text(msg)
+
 
 async def cmd_w_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return await deny(update)
     if not context.args:
-        return await update.message.reply_text(
+        return await update.effective_message.reply_text(
             "用法：\n"
             "/w_mode every        (每次都报警)\n"
             "/w_mode dedupe       (开启去重)\n"
@@ -232,43 +294,96 @@ async def cmd_w_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.args[0] == "every":
         state["alert_every_time"] = True
         persist()
-        return await update.message.reply_text("✅ 模式：每次出现都报警（不去重）")
+        return await update.effective_message.reply_text("✅ 模式：每次出现都报警（不去重）")
     if context.args[0] == "dedupe":
         state["alert_every_time"] = False
         persist()
-        return await update.message.reply_text("✅ 模式：开启去重（同地址不重复报警）")
+        return await update.effective_message.reply_text("✅ 模式：开启去重（同地址不重复报警）")
     if context.args[0] == "scope" and len(context.args) >= 2 and context.args[1] in ("global", "per_group"):
         state["dedupe_scope"] = context.args[1]
         persist()
-        return await update.message.reply_text(f"✅ 去重范围：{state['dedupe_scope']}")
-    await update.message.reply_text("参数不对，发 /w_mode 看用法")
+        return await update.effective_message.reply_text(f"✅ 去重范围：{state['dedupe_scope']}")
+    await update.effective_message.reply_text("参数不对，发 /w_mode 看用法")
+
 
 async def cmd_w_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
     /w_check <地址或包含地址的文本>
-    返回：机器人识别到的标准地址、是否在白名单
     """
     if not is_admin(update):
         return await deny(update)
     if not context.args:
-        return await update.message.reply_text("用法：/w_check <地址或包含地址的文本>")
+        return await update.effective_message.reply_text("用法：/w_check <地址或包含地址的文本>")
 
     text = " ".join(context.args)
     addrs = extract_addresses(text)
     if not addrs:
-        return await update.message.reply_text("❌ 没识别到地址")
+        return await update.effective_message.reply_text("❌ 没识别到地址")
 
-    allowlist = get_allowlist()
-    lines = []
-    for a in addrs:
-        lines.append(f"{a}  |  白名单={'是' if a in allowlist else '否'}")
-    await update.message.reply_text("识别结果：\n" + "\n".join(lines))
+    al = allowlist_cached()
+    lines = [f"{a}  |  白名单={'是' if a in al else '否'}" for a in addrs]
+    await update.effective_message.reply_text("识别结果：\n" + "\n".join(lines))
+
+
+# --- 白名单命令：飞机上直接加/删/看 ---
+async def cmd_w_allow_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return await deny(update)
+    if not context.args:
+        return await update.effective_message.reply_text("用法：/w_allow_add <地址>")
+    addr = canon_addr(" ".join(context.args))
+    if not addr:
+        return await update.effective_message.reply_text("❌ 地址为空")
+    db_allow_add(addr, update.effective_user.id)
+    await update.effective_message.reply_text(f"✅ 已加白：{addr}")
+
+
+async def cmd_w_allow_del(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return await deny(update)
+    if not context.args:
+        return await update.effective_message.reply_text("用法：/w_allow_del <地址>")
+    addr = canon_addr(" ".join(context.args))
+    db_allow_del(addr)
+    await update.effective_message.reply_text(f"🗑 已删白：{addr}")
+
+
+async def cmd_w_allow_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return await deny(update)
+    al = sorted(allowlist_cached())
+    if not al:
+        return await update.effective_message.reply_text("白名单为空")
+    # 防止太长，最多发前 200 条
+    await update.effective_message.reply_text("白名单：\n" + "\n".join(al[:200]))
+
+
+async def cmd_w_seen_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """
+    /w_seen_reset all
+    /w_seen_reset this
+    """
+    if not is_admin(update):
+        return await deny(update)
+    if not context.args:
+        return await update.effective_message.reply_text("用法：/w_seen_reset all 或 /w_seen_reset this")
+
+    if context.args[0] == "all":
+        db_seen_reset(None)
+        return await update.effective_message.reply_text("✅ 已清空全部去重记录")
+    if context.args[0] == "this":
+        chat = update.effective_chat
+        scope = seen_scope(chat.id)
+        db_seen_reset(scope)
+        return await update.effective_message.reply_text(f"✅ 已清空本范围去重记录：{scope}")
+
+    await update.effective_message.reply_text("参数不对：/w_seen_reset all 或 /w_seen_reset this")
+
 
 # ------------------ 监听 ------------------
-
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
-    if not msg or not msg.text:
+    msg = update.effective_message
+    if not msg or not getattr(msg, "text", None):
         return
     chat = update.effective_chat
     if not chat:
@@ -282,29 +397,26 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not addrs:
         return
 
-    allowlist = get_allowlist()
-
+    al = allowlist_cached()
     hits = []
+
     for a in addrs:
-        if a in allowlist:
+        if a in al:
             continue
-        if seen_check(chat.id, a):
+        if should_skip_by_seen(chat.id, a):
             continue
         hits.append(a)
         if not state.get("alert_every_time", True):
-            seen_mark(chat.id, a)
+            mark_seen(chat.id, a)
 
     if not hits:
         return
 
     alert_id = state.get("alert_chat_id")
     if not alert_id:
-        return  # 没设报警群就不报（避免在监控群刷屏）
+        return  # 没设报警群就不报
 
-    if not state.get("alert_every_time", True):
-        persist()
-
-    user = msg.from_user
+    user = getattr(msg, "from_user", None)
     sender = f"@{user.username}" if user and user.username else (user.full_name if user else "Unknown")
     title = chat.title or str(chat.id)
 
@@ -317,24 +429,34 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"命中地址：\n" + "\n".join(hits) +
         f"\n\n原文(截断)：\n{msg.text[:1200]}"
     )
+
     await context.bot.send_message(chat_id=alert_id, text=alert_text)
 
-# ------------------ 启动 ------------------
 
+# ------------------ 启动 ------------------
 def main():
-    log("=====================================================")
-    log("Bot starting...")
-    log(f"Python: {sys.version}")
-    log(f"BASE_DIR: {BASE_DIR}")
-    log(f"ALLOWLIST_FILE: {ALLOWLIST_FILE}")
-    log("=====================================================")
+    print("=====================================================")
+    print("Bot starting...")
+    print(f"Python: {sys.version}")
+    print("=====================================================")
 
     if not BOT_TOKEN or ":" not in BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN 不正确：必须形如 123456:AA...")
+        raise RuntimeError("BOT_TOKEN 不正确或未设置：请在 Railway Variables 里设置 BOT_TOKEN")
+
+    # 启动自动建表
+    init_db()
+
+    # 从 DB 加载 state
+    global state
+    state = db_get_state()
+    # 兜底补齐字段（防止老数据缺字段）
+    for k, v in DEFAULT_STATE.items():
+        state.setdefault(k, v)
+    persist()
 
     app = Application.builder().token(BOT_TOKEN).build()
 
-    # 命令都加 w_ 前缀，避免和别的机器人冲突
+    # 基础命令
     app.add_handler(CommandHandler("w_setalert", cmd_w_setalert))
     app.add_handler(CommandHandler("w_bind", cmd_w_bind))
     app.add_handler(CommandHandler("w_unbind", cmd_w_unbind))
@@ -342,11 +464,20 @@ def main():
     app.add_handler(CommandHandler("w_mode", cmd_w_mode))
     app.add_handler(CommandHandler("w_check", cmd_w_check))
 
+    # 白名单命令（飞机上加/删/看）
+    app.add_handler(CommandHandler("w_allow_add", cmd_w_allow_add))
+    app.add_handler(CommandHandler("w_allow_del", cmd_w_allow_del))
+    app.add_handler(CommandHandler("w_allow_list", cmd_w_allow_list))
+
+    # 去重记录清理
+    app.add_handler(CommandHandler("w_seen_reset", cmd_w_seen_reset))
+
+    # 监听文本
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
 
-    log("Bot running... Ctrl+C stop")
+    print("Bot running... Ctrl+C stop")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
+
 
 if __name__ == "__main__":
     main()
-
