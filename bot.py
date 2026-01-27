@@ -10,7 +10,7 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
 # ===================== 你要填：管理员ID（只填ID） =====================
-ADMIN_IDS = {8007220803, 5627412170, 6682993271, 1868773653,7261403269}
+ADMIN_IDS = {8007220803, 5627412170, 6682993271, 1868773653,7261403269,8024018596,7919718358,7508822501,8024018596}
 # ====================================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
@@ -450,5 +450,6 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
 
