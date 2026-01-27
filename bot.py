@@ -9,19 +9,28 @@ from psycopg.types.json import Jsonb
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
 
-
-# ===================== 你要填：管理员ID（只填ID，不填token） =====================
+# ===================== 你要填：管理员ID（只填ID） =====================
 ADMIN_IDS = {8007220803, 5627412170, 6682993271, 1868773653, 7732943107}
-# ============================================================================
+# ====================================================================
 
-# Railway Variables 里配置
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 DB_URL = os.getenv("DATABASE_URL", "")
 
+# ===== ENV 自检（不打印真实密钥）=====
+print("=====================================================")
+print("Bot starting...")
+print("ENV CHECK -> BOT_TOKEN len:", len(BOT_TOKEN))
+print("ENV CHECK -> DATABASE_URL exists:", bool(DB_URL))
+print("Python:", sys.version)
+print("=====================================================")
+
+if not BOT_TOKEN or ":" not in BOT_TOKEN:
+    raise RuntimeError("BOT_TOKEN 未设置或不正确：请在 Railway Variables 里设置 BOT_TOKEN")
+if not DB_URL or not DB_URL.startswith("postgres"):
+    raise RuntimeError("DATABASE_URL 未设置或不正确：请在 Railway Variables 里设置 DATABASE_URL")
+
 # ===== 地址识别 =====
-# TRC20(TRON) Base58：严格 34 位（T + 33）。大小写有意义，不要 lower()
 TRC20_RE = re.compile(r"\bT[1-9A-HJ-NP-Za-km-z]{33}\b")
-# EVM：0x + 40 hex
 EVM_RE = re.compile(r"\b0x[a-fA-F0-9]{40}\b")
 
 
@@ -32,23 +41,17 @@ def now_str() -> str:
 def normalize_text(s: str) -> str:
     if not s:
         return ""
-    # 去掉常见零宽字符/全角空格
     s = s.replace("\u200b", "").replace("\u200c", "").replace("\u200d", "").replace("\ufeff", "")
     s = s.replace("\u3000", " ")
     return s
 
 
 def canon_addr(a: str) -> str:
-    """
-    统一地址格式：
-    - EVM：统一小写（0x）
-    - TRC20：保留大小写（Base58 大小写有意义）
-    """
     a = normalize_text(a).strip()
     if a.startswith(("0x", "0X")) and len(a) >= 42:
         return a[:42].lower()
     if a.startswith(("T", "t")) and len(a) >= 34:
-        return a[:34]  # 不 lower
+        return a[:34]  # TRC20 不 lower
     return a
 
 
@@ -86,19 +89,13 @@ DEFAULT_STATE = {
 
 
 def db_conn():
-    if not DB_URL:
-        raise RuntimeError("缺少 DATABASE_URL（请在 Railway Variables 里设置）")
-    # autocommit True，避免忘记提交
+    # autocommit=True 省心
     return psycopg.connect(DB_URL, autocommit=True)
 
 
 def init_db():
-    """
-    启动自动建表 + 初始化 state（无需手动敲SQL）
-    """
     with db_conn() as conn:
         with conn.cursor() as cur:
-            # KV 表：存 state 等配置
             cur.execute("""
             create table if not exists bot_kv (
               k text primary key,
@@ -106,7 +103,6 @@ def init_db():
               updated_at timestamptz not null default now()
             );
             """)
-            # allowlist 表：白名单
             cur.execute("""
             create table if not exists allowlist (
               addr text primary key,
@@ -114,7 +110,6 @@ def init_db():
               added_at timestamptz default now()
             );
             """)
-            # seen 表：去重记录
             cur.execute("""
             create table if not exists seen_addr (
               scope text not null,   -- 'global' 或 'chat:<id>'
@@ -124,7 +119,6 @@ def init_db():
             );
             """)
 
-            # 初始化 state
             cur.execute("select v from bot_kv where k='state'")
             row = cur.fetchone()
             if not row:
@@ -139,9 +133,7 @@ def db_get_state():
         with conn.cursor() as cur:
             cur.execute("select v from bot_kv where k='state'")
             row = cur.fetchone()
-            if not row:
-                return DEFAULT_STATE.copy()
-            return row[0]
+            return row[0] if row else DEFAULT_STATE.copy()
 
 
 def db_save_state(state_obj: dict):
@@ -214,13 +206,11 @@ def is_bound(chat_id: int) -> bool:
 
 
 def get_allowlist() -> set:
-    # 简单直接读DB（量不大够用）
     return db_get_allowlist()
 
 
 def seen_scope(chat_id: int) -> str:
-    scope = state.get("dedupe_scope", "per_group")
-    if scope == "global":
+    if state.get("dedupe_scope", "per_group") == "global":
         return "global"
     return f"chat:{chat_id}"
 
@@ -235,7 +225,7 @@ def mark_seen(chat_id: int, addr: str):
     db_seen_mark(seen_scope(chat_id), addr)
 
 
-# ------------------ 命令（w_ 前缀）------------------
+# ------------------ 命令 ------------------
 async def cmd_w_setalert(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return await deny(update)
@@ -273,7 +263,6 @@ async def cmd_w_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     al = get_allowlist()
     msg = (
         "📌 状态\n"
-        f"- Python: {sys.version.split()[0]}\n"
         f"- 报警群ID: {state.get('alert_chat_id')}\n"
         f"- 监控群数量: {len(state.get('bound_chat_ids', []))}\n"
         f"- 每次都报警: {state.get('alert_every_time')}\n"
@@ -314,9 +303,6 @@ async def cmd_w_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_w_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    /w_check <地址或包含地址的文本>
-    """
     if not is_admin(update):
         return await deny(update)
     if not context.args:
@@ -332,15 +318,12 @@ async def cmd_w_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text("识别结果：\n" + "\n".join(lines))
 
 
-# --- 白名单命令：飞机上加/删/看（管理员） ---
 async def cmd_w_allow_add(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return await deny(update)
     if not context.args:
         return await update.effective_message.reply_text("用法：/w_allow_add <地址>")
     addr = canon_addr(" ".join(context.args))
-    if not addr:
-        return await update.effective_message.reply_text("❌ 地址为空")
     db_allow_add(addr, update.effective_user.id)
     await update.effective_message.reply_text(f"✅ 已加白：{addr}")
 
@@ -364,12 +347,7 @@ async def cmd_w_allow_list(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text("白名单：\n" + "\n".join(al[:200]))
 
 
-# --- 去重记录清理 ---
 async def cmd_w_seen_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    /w_seen_reset all
-    /w_seen_reset this
-    """
     if not is_admin(update):
         return await deny(update)
     if not context.args:
@@ -397,7 +375,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not chat:
         return
 
-    # 只监控绑定的群
     if not is_bound(chat.id):
         return
 
@@ -407,7 +384,6 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     al = get_allowlist()
     hits = []
-
     for a in addrs:
         if a in al:
             continue
@@ -422,7 +398,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     alert_id = state.get("alert_chat_id")
     if not alert_id:
-        return  # 没设报警群就不报，避免刷屏
+        return
 
     user = getattr(msg, "from_user", None)
     sender = f"@{user.username}" if user and user.username else (user.full_name if user else "Unknown")
@@ -437,37 +413,23 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"命中地址：\n" + "\n".join(hits) +
         f"\n\n原文(截断)：\n{msg.text[:1200]}"
     )
-
     await context.bot.send_message(chat_id=alert_id, text=alert_text)
 
 
 # ------------------ 启动 ------------------
 def main():
-    print("=====================================================")
-    print("Bot starting...")
-    print(f"Python: {sys.version}")
-    print("=====================================================")
-
-    if not BOT_TOKEN or ":" not in BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN 未设置或不正确：请在 Railway Variables 里设置 BOT_TOKEN")
-    if not DB_URL or not DB_URL.startswith("postgres"):
-        raise RuntimeError("DATABASE_URL 未设置或不正确：请在 Railway Variables 里设置 DATABASE_URL")
-
-    # 自动建表
     init_db()
 
-    # 从 DB 加载 state
     global state
     state = db_get_state()
 
-    # 兜底补齐字段（防止老数据缺字段）
+    # 补齐字段
     for k, v in DEFAULT_STATE.items():
         state.setdefault(k, v)
     persist()
 
     app = Application.builder().token(BOT_TOKEN).build()
 
-    # 配置命令
     app.add_handler(CommandHandler("w_setalert", cmd_w_setalert))
     app.add_handler(CommandHandler("w_bind", cmd_w_bind))
     app.add_handler(CommandHandler("w_unbind", cmd_w_unbind))
@@ -475,18 +437,14 @@ def main():
     app.add_handler(CommandHandler("w_mode", cmd_w_mode))
     app.add_handler(CommandHandler("w_check", cmd_w_check))
 
-    # 白名单命令
     app.add_handler(CommandHandler("w_allow_add", cmd_w_allow_add))
     app.add_handler(CommandHandler("w_allow_del", cmd_w_allow_del))
     app.add_handler(CommandHandler("w_allow_list", cmd_w_allow_list))
-
-    # 去重清理
     app.add_handler(CommandHandler("w_seen_reset", cmd_w_seen_reset))
 
-    # 监听文本
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
 
-    print("Bot running... Ctrl+C stop")
+    print("Bot running...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
