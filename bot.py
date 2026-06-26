@@ -15,6 +15,7 @@ ADMIN_IDS = {8007220803, 6634195531,5961946614,7261403269}
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 DB_URL = os.getenv("DATABASE_URL", "")
+MISE_PYTHON_GITHUB_ATTESTATIONS=false
 
 # ===== ENV 自检（不打印真实密钥）=====
 print("=====================================================")
